@@ -1,0 +1,308 @@
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+}
+
+interface TellerWebhookPayload {
+  id: string
+  payload: {
+    enrollment_id?: string
+    reason?: string
+    transactions?: any[]
+    account_id?: string
+    status?: string
+  }
+  timestamp: string
+  type: 'enrollment.disconnected' | 'transactions.processed' | 'account.number_verification.processed' | 'webhook.test'
+}
+
+interface WebhookSignature {
+  timestamp: string
+  signatures: string[]
+}
+
+serve(async (req) => {
+  // Handle CORS preflight requests
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders })
+  }
+
+  try {
+    // Verify webhook signature
+    const signature = req.headers.get('Teller-Signature')
+    if (!signature) {
+      console.error('Missing Teller-Signature header')
+      return new Response(JSON.stringify({ error: 'Missing signature' }), {
+        status: 401,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
+    }
+
+    // Parse signature header
+    const signatureData = parseTellerSignature(signature)
+    if (!signatureData) {
+      console.error('Invalid signature format')
+      return new Response(JSON.stringify({ error: 'Invalid signature format' }), {
+        status: 401,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
+    }
+
+    // Verify timestamp (prevent replay attacks)
+    const timestamp = parseInt(signatureData.timestamp)
+    const now = Math.floor(Date.now() / 1000)
+    if (now - timestamp > 180) { // 3 minutes
+      console.error('Webhook timestamp too old')
+      return new Response(JSON.stringify({ error: 'Timestamp too old' }), {
+        status: 401,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
+    }
+
+    // Get webhook body
+    const body = await req.text()
+    
+    // Verify signature
+    const signingSecret = Deno.env.get('TELLER_WEBHOOK_SECRET')
+    if (!signingSecret) {
+      console.error('Missing TELLER_WEBHOOK_SECRET')
+      return new Response(JSON.stringify({ error: 'Webhook secret not configured' }), {
+        status: 500,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
+    }
+
+    const isValidSignature = verifyTellerSignature(
+      signatureData.timestamp,
+      body,
+      signingSecret,
+      signatureData.signatures
+    )
+
+    if (!isValidSignature) {
+      console.error('Invalid webhook signature')
+      return new Response(JSON.stringify({ error: 'Invalid signature' }), {
+        status: 401,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
+    }
+
+    // Parse webhook payload
+    const webhookData: TellerWebhookPayload = JSON.parse(body)
+    console.log('Received Teller webhook:', webhookData.type, webhookData.id)
+
+    // Initialize Supabase client
+    const supabaseUrl = Deno.env.get('SUPABASE_URL')!
+    const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
+    const supabase = createClient(supabaseUrl, supabaseServiceKey)
+
+    // Process webhook based on type
+    switch (webhookData.type) {
+      case 'enrollment.disconnected':
+        await handleEnrollmentDisconnected(supabase, webhookData)
+        break
+      
+      case 'transactions.processed':
+        await handleTransactionsProcessed(supabase, webhookData)
+        break
+      
+      case 'account.number_verification.processed':
+        await handleAccountVerificationProcessed(supabase, webhookData)
+        break
+      
+      case 'webhook.test':
+        console.log('Webhook test received successfully')
+        break
+      
+      default:
+        console.warn('Unknown webhook type:', webhookData.type)
+    }
+
+    return new Response(JSON.stringify({ success: true }), {
+      status: 200,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    })
+
+  } catch (error) {
+    console.error('Webhook processing error:', error)
+    return new Response(JSON.stringify({ error: 'Internal server error' }), {
+      status: 500,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    })
+  }
+})
+
+function parseTellerSignature(signatureHeader: string): WebhookSignature | null {
+  try {
+    const parts = signatureHeader.split(',')
+    const timestamp = parts.find(p => p.startsWith('t='))?.split('=')[1]
+    const signatures = parts
+      .filter(p => p.startsWith('v1='))
+      .map(p => p.split('=')[1])
+
+    if (!timestamp || signatures.length === 0) {
+      return null
+    }
+
+    return { timestamp, signatures }
+  } catch (error) {
+    console.error('Error parsing signature:', error)
+    return null
+  }
+}
+
+function verifyTellerSignature(
+  timestamp: string,
+  body: string,
+  secret: string,
+  expectedSignatures: string[]
+): boolean {
+  try {
+    const signedMessage = `${timestamp}.${body}`
+    const encoder = new TextEncoder()
+    const key = encoder.encode(secret)
+    const message = encoder.encode(signedMessage)
+
+    // Calculate HMAC-SHA256
+    const cryptoKey = crypto.subtle.importKey(
+      'raw',
+      key,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    )
+
+    return cryptoKey.then(key => {
+      return crypto.subtle.sign('HMAC', key, message)
+    }).then(signature => {
+      const signatureHex = Array.from(new Uint8Array(signature))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('')
+      
+      return expectedSignatures.includes(signatureHex)
+    })
+  } catch (error) {
+    console.error('Error verifying signature:', error)
+    return false
+  }
+}
+
+async function handleEnrollmentDisconnected(supabase: any, webhookData: TellerWebhookPayload) {
+  const { enrollment_id, reason } = webhookData.payload
+  
+  if (!enrollment_id) {
+    console.error('Missing enrollment_id in disconnected webhook')
+    return
+  }
+
+  try {
+    // Update connected account status
+    const { error } = await supabase
+      .from('connected_accounts')
+      .update({
+        status: 'disconnected',
+        disconnected_reason: reason,
+        disconnected_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      })
+      .eq('teller_enrollment_id', enrollment_id)
+
+    if (error) {
+      console.error('Error updating connected account:', error)
+      return
+    }
+
+    // Get user info for notification
+    const { data: accountData } = await supabase
+      .from('connected_accounts')
+      .select('created_by, account_name')
+      .eq('teller_enrollment_id', enrollment_id)
+      .single()
+
+    if (accountData) {
+      // Create notification for user
+      await supabase
+        .from('notifications')
+        .insert({
+          user_email: accountData.created_by,
+          type: 'account_disconnected',
+          title: 'Bank Account Disconnected',
+          message: `Your ${accountData.account_name} account has been disconnected. Please reconnect it to continue using our services.`,
+          data: {
+            enrollment_id,
+            reason,
+            account_name: accountData.account_name
+          },
+          created_at: new Date().toISOString()
+        })
+
+      console.log(`Enrollment ${enrollment_id} disconnected: ${reason}`)
+    }
+  } catch (error) {
+    console.error('Error handling enrollment disconnection:', error)
+  }
+}
+
+async function handleTransactionsProcessed(supabase: any, webhookData: TellerWebhookPayload) {
+  const { transactions } = webhookData.payload
+  
+  if (!transactions || transactions.length === 0) {
+    return
+  }
+
+  try {
+    // Update transactions with new categorization data
+    for (const transaction of transactions) {
+      const { error } = await supabase
+        .from('transactions')
+        .update({
+          category: transaction.category,
+          subcategory: transaction.subcategory,
+          merchant_name: transaction.merchant_name,
+          updated_at: new Date().toISOString()
+        })
+        .eq('teller_transaction_id', transaction.id)
+
+      if (error) {
+        console.error('Error updating transaction:', error)
+      }
+    }
+
+    console.log(`Processed ${transactions.length} transactions`)
+  } catch (error) {
+    console.error('Error handling transactions processed:', error)
+  }
+}
+
+async function handleAccountVerificationProcessed(supabase: any, webhookData: TellerWebhookPayload) {
+  const { account_id, status } = webhookData.payload
+  
+  if (!account_id) {
+    console.error('Missing account_id in verification webhook')
+    return
+  }
+
+  try {
+    // Update account verification status
+    const { error } = await supabase
+      .from('connected_accounts')
+      .update({
+        verification_status: status,
+        verified_at: status === 'completed' ? new Date().toISOString() : null,
+        updated_at: new Date().toISOString()
+      })
+      .eq('teller_account_id', account_id)
+
+    if (error) {
+      console.error('Error updating account verification:', error)
+      return
+    }
+
+    console.log(`Account ${account_id} verification status: ${status}`)
+  } catch (error) {
+    console.error('Error handling account verification:', error)
+  }
+}
